@@ -242,9 +242,10 @@ class Evaluator:
                     return None
                 interval = pinterval(poly)
                 if interval is None or interval[0] < 0 or interval[1] >= 2 ** child.size():
-                    # A 32-bit slot whose box interval straddles zero
-                    # may still normalise to a biased lane in range.
-                    if child.size() == 32:
+                    # A 32-bit slot (or a 16-bit lane, from the whole-word
+                    # conditional subtract) whose box interval straddles
+                    # zero may still normalise to a biased lane in range.
+                    if child.size() in (16, 32):
                         poly = self.proof._slot_form(poly)
                         interval = None if poly is None else pinterval(poly)
                     if interval is None or interval[0] < 0 or interval[1] >= 2 ** child.size():
@@ -267,6 +268,18 @@ class Evaluator:
                     interval = pinterval(slot)
                     if interval is not None and 0 <= interval[0] and interval[1] < 2 ** 16:
                         return slot
+                    # A 16-bit lane whose box interval straddles zero may
+                    # still normalise to a biased lane in range (the
+                    # whole-word conditional subtract: the lane polynomial
+                    # is e.g. x + 6144 - 12289*bit, interval [-6145, 18432],
+                    # but the extracted field is the biased lane Y in
+                    # [0, 12288] once the pending reduce bit is proved,
+                    # exactly as for 32-bit slots in the concat case).
+                    normalised = self.proof._slot_form(slot)
+                    if normalised is not None:
+                        interval = pinterval(normalised)
+                        if interval is not None and 0 <= interval[0] and interval[1] < 2 ** 16:
+                            return normalised
             if child is not None and lo == 0:
                 interval = pinterval(child)
                 if interval is not None and 0 <= interval[0] and interval[1] < 2 ** width:
