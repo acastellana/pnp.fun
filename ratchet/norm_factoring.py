@@ -4,7 +4,11 @@ The convolution candidate computes, per group of eight canonical lanes,
 the middle coefficient ``sum y_i * (12288 - y_i)`` of a packed product,
 where ``y_i`` is the biased lane ``m_i + 6144 - 12289 * [m_i > 6144]``
 (``m_i`` the lane itself for s2, ``(h_i - s_i) mod 12289`` for the
-difference).  The reference computes the centred square sum.  Per lane
+difference).  A shared-reversal candidate instead reverses a whole
+16-lane word once, complements it, and extracts the middle coefficient
+of a sum of two packed products (the even and odd lanes), covering
+sixteen lanes per summand with a single shift.  The reference computes
+the centred square sum.  Per lane
 
     y * (12288 - y) + centred_square(m) == 6144**2
 
@@ -786,15 +790,35 @@ class NormProof:
 
     # -- candidate groups ------------------------------------------------------
     def _candidate_group(self, summand):
-        """Middle coefficient polynomial and lane keys for one group."""
-        product = _convolution_product(summand)
-        if product is None:
+        """Middle coefficient polynomial and lane keys for one group.
+
+        A summand extracts the middle coefficient of one packed
+        product (eight lanes) or of a sum of two or three packed
+        products (the shared-reversal shape: even and odd lanes of a
+        16-lane word under one extraction).  Every factor slot lies
+        in [0, 12288] (checked in _group_with_packed), so each
+        product's coefficient at any 32-bit position is at most
+        8 * 12288**2 and a sum of at most three products has every
+        coefficient below 3 * 8 * 12288**2 < 2**32.  No coefficient
+        therefore carries into the next 32-bit field, and the
+        extracted field is exactly the sum of the products' middle
+        coefficients, each recognised separately below.
+        """
+        products = _convolution_products(summand)
+        if products is None:
             return None
-        for packed, complement in (product, product[::-1]):
-            result = self._group_with_packed(packed, complement)
-            if result is not None:
-                return result
-        return None
+        middle, keys = {}, []
+        for product in products:
+            result = None
+            for packed, complement in (product, product[::-1]):
+                result = self._group_with_packed(packed, complement)
+                if result is not None:
+                    break
+            if result is None:
+                return None
+            middle = padd(middle, result[0])
+            keys.extend(result[1])
+        return middle, keys
 
     def _group_with_packed(self, packed, complement):
         packed_poly = self.evaluator.expand(packed)
@@ -891,7 +915,7 @@ class NormProof:
         # Fail fast on non-convolution candidates (the scalar family
         # is handled by range factoring plus the existing decision).
         summands = _flatten_add(cand_total)
-        if summands is None or any(_convolution_product(s) is None for s in summands):
+        if summands is None or any(_convolution_products(s) is None for s in summands):
             return False
         # Lane canonicity under the path conditions and range-good.
         offsets = [base + 2 * k for base in LANE_BASES for k in range(LANES_PER_ARRAY)]
@@ -968,8 +992,23 @@ def _flatten_add(term):
     return [term]
 
 
-def _convolution_product(summand):
-    """Concat(0, Extract(255, 224, bvmul(F, G))) -> (F, G), or None."""
+# A summand may sum at most this many packed products under one
+# extraction: each product coefficient is at most 8 * 12288**2, and
+# 3 * 8 * 12288**2 < 2**32 <= 4 * 8 * 12288**2, so three is the
+# largest count whose coefficients provably never carry between
+# 32-bit fields.
+MAX_PRODUCTS_PER_SUMMAND = 3
+
+
+def _convolution_products(summand):
+    """Concat(0, Extract(255, 224, F1*G1 + ... + Fk*Gk)) -> [(F, G)], or None.
+
+    k is 1 for the original per-half shape and 2 for the
+    shared-reversal shape (even and odd lanes summed before the
+    single extraction); k above MAX_PRODUCTS_PER_SUMMAND is
+    rejected because the no-carry coefficient bound would fail.
+    Any non-product addend is rejected.
+    """
     term = summand
     if z3.is_app_of(term, z3.Z3_OP_CONCAT):
         children = term.children()
@@ -980,10 +1019,16 @@ def _convolution_product(summand):
         term = term.arg(0)
     if not z3.is_app_of(term, z3.Z3_OP_EXTRACT) or term.params() != [255, 224]:
         return None
-    product = term.arg(0)
-    if not z3.is_app_of(product, z3.Z3_OP_BMUL) or product.num_args() != 2:
+    body = term.arg(0)
+    addends = _flatten_add(body)
+    if not 1 <= len(addends) <= MAX_PRODUCTS_PER_SUMMAND:
         return None
-    return product.children()
+    products = []
+    for addend in addends:
+        if not z3.is_app_of(addend, z3.Z3_OP_BMUL) or addend.num_args() != 2:
+            return None
+        products.append(tuple(addend.children()))
+    return products
 
 
 def prove_norm_identity(reference, candidate):

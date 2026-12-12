@@ -7,7 +7,9 @@ import z3
 from ratchet.norm_factoring import (
     HALF,
     LANE_MAX,
+    MAX_PRODUCTS_PER_SUMMAND,
     Q,
+    _convolution_products,
     padd,
     patom,
     pconst,
@@ -47,6 +49,38 @@ def test_packed_flag_pair_shape():
     assert _flag_pair(wrong) is None
 
 
+def test_shared_reversal_summand_shape():
+    # The shared-reversal candidate sums the even- and odd-lane packed
+    # products before one extraction.  Recognition is exact: one to
+    # MAX_PRODUCTS_PER_SUMMAND products are accepted (the no-carry
+    # coefficient bound 3 * 8 * 12288**2 < 2**32), anything else is
+    # rejected and leaves the formula to the existing decision path.
+    assert MAX_PRODUCTS_PER_SUMMAND * 8 * LANE_MAX ** 2 < 2 ** 32
+    assert (MAX_PRODUCTS_PER_SUMMAND + 1) * 8 * LANE_MAX ** 2 >= 2 ** 32
+    factors = [z3.BitVec(name, 256) for name in 'abcdefghi']
+    products = [factors[2 * i] * factors[2 * i + 1] for i in range(4)]
+
+    def summand(body, hi=255, lo=224):
+        return z3.Concat(z3.BitVecVal(0, 224), z3.Extract(hi, lo, body))
+
+    assert _convolution_products(summand(products[0])) == [
+        (factors[0], factors[1])]
+    assert _convolution_products(summand(products[0] + products[1])) == [
+        (factors[0], factors[1]), (factors[2], factors[3])]
+    assert len(_convolution_products(
+        summand(products[0] + products[1] + products[2]))) == 3
+    # Four products could carry between 32-bit fields: rejected.
+    assert _convolution_products(
+        summand(products[0] + products[1] + products[2] + products[3])) is None
+    # A non-product addend is not a convolution summand.
+    assert _convolution_products(
+        summand(products[0] + z3.BitVecVal(1, 256))) is None
+    assert _convolution_products(summand(factors[0])) is None
+    # Only the middle-coefficient extraction is recognised.
+    assert _convolution_products(
+        summand(products[0] + products[1], hi=223, lo=192)) is None
+
+
 def test_norm_proof_fails_closed_on_unrecognised_outcomes():
     word = z3.BitVecVal(1, 256)
     outcome = SimpleNamespace(ret=[(word, i) for i in range(32)], path=[])
@@ -56,5 +90,6 @@ def test_norm_proof_fails_closed_on_unrecognised_outcomes():
 if __name__ == '__main__':
     test_biased_lane_identity_by_coefficients()
     test_packed_flag_pair_shape()
+    test_shared_reversal_summand_shape()
     test_norm_proof_fails_closed_on_unrecognised_outcomes()
-    print('3 norm factoring regression tests passed')
+    print('4 norm factoring regression tests passed')
